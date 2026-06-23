@@ -1,0 +1,14 @@
+# 运行环境
+*.log
+*.pid
+__pycache__/
+*.pyc
+
+# 敏感配置
+.env
+
+# 运行时数据
+download_status.json
+
+# macOS
+.DS_Store
