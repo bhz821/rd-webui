@@ -33,19 +33,19 @@ def _cached_get(key, fetch_fn, ttl=CACHE_TTL):
 
 
 def _get(path):
-    r = requests.get(f"{BASE}{path}", headers=HEADERS, timeout=30)
+    r = requests.get(f"{BASE}{path}", headers=HEADERS, timeout=(10, 10))
     r.raise_for_status()
     return r.json()
 
 
 def _post(path, data=None):
-    r = requests.post(f"{BASE}{path}", headers=HEADERS, data=data, timeout=30)
+    r = requests.post(f"{BASE}{path}", headers=HEADERS, data=data, timeout=(10, 10))
     r.raise_for_status()
     return r.json()
 
 
 def _delete(path):
-    r = requests.delete(f"{BASE}{path}", headers=HEADERS, timeout=30)
+    r = requests.delete(f"{BASE}{path}", headers=HEADERS, timeout=(10, 10))
     r.raise_for_status()
     return r.json() if r.text else {}
 

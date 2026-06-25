@@ -5,10 +5,11 @@ Flask app — 列出 RD 文件（分组），勾选下载到 Samba，可删除 R
 import os
 import threading
 import json
+from datetime import datetime
 from flask import Flask, render_template_string, request, jsonify
 
 from rd_api import get_all_files, delete_torrent
-from downloader import download_file, get_download_status, get_all_statuses, get_samba_free_space
+from downloader import download_file, get_download_status, get_all_statuses, get_samba_free_space, clean_stale_downloads, ensure_stale_cleaner
 
 app = Flask(__name__)
 
@@ -90,6 +91,11 @@ HTML_TEMPLATE = r"""
   .file-check { width: 16px; height: 16px; accent-color: #4ade80; cursor: pointer; flex-shrink: 0; }
   .f-name { flex: 1; font-size: 0.85rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .f-size { color: #888; font-size: 0.8rem; white-space: nowrap; min-width: 60px; text-align: right; }
+  .f-cat { display: flex; gap: 2px; }
+  .cat-btn { padding: 2px 6px; border-radius: 4px; border: 1px solid #333; background: #1a1a24; cursor: pointer; font-size: 0.85rem; line-height: 1.2; }
+  .cat-btn.active { border-color: #4ade80; background: #2a5a3a; }
+  .cat-tv.active { border-color: #60a5fa; background: #1e3a5f; }
+  .cat-mov.active { border-color: #f59e0b; background: #5f4a1e; }
   .f-status { min-width: 70px; text-align: center; }
   .badge { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 0.7rem; font-weight: 600; }
   .badge-done { background: #14532d; color: #4ade80; }
@@ -97,6 +103,24 @@ HTML_TEMPLATE = r"""
   .badge-pending { background: #2a2a36; color: #666; }
   .badge-error { background: #5f1e1e; color: #f87171; }
   @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }
+
+  /* Download queue */
+  #download-queue { background: #1a1a24; border-radius: 10px; margin-bottom: 12px;
+                    border: 1px solid #282830; overflow: hidden; }
+  .queue-item { display: flex; align-items: center; gap: 10px; padding: 10px 16px;
+                border-bottom: 1px solid #282830; }
+  .queue-item:last-child { border-bottom: none; }
+  .queue-active { border-left: 3px solid #60a5fa; }
+  .queue-error { border-left: 3px solid #f87171; background: #2a1a1a; }
+  .queue-icon { font-size: 1rem; flex-shrink: 0; width: 24px; text-align: center; }
+  .queue-name { flex: 1; font-size: 0.85rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .queue-status { min-width: 100px; text-align: center; }
+  .queue-action { flex-shrink: 0; }
+  .queue-empty { padding: 16px; text-align: center; color: #555; font-size: 0.85rem; }
+  .queue-progress { display: flex; align-items: center; gap: 6px; min-width: 100px; }
+  .progress-track { flex: 1; height: 4px; background: #333; border-radius: 2px; overflow: hidden; min-width: 50px; }
+  .progress-fill { height: 100%; background: #4ade80; border-radius: 2px; transition: width .5s; }
+  .progress-text { font-size: 0.7rem; color: #888; min-width: 36px; text-align: right; white-space: nowrap; }
 
   /* Empty state */
   .empty { text-align: center; padding: 60px 20px; color: #555; }
@@ -134,6 +158,37 @@ HTML_TEMPLATE = r"""
 </div>
 
 <div id="progress-bar"><div class="fill" id="progress-fill"></div></div>
+
+<div id="download-queue">
+  {% for d in active_downloads %}
+  <div class="queue-item {{ 'queue-error' if d.status == 'error' else 'queue-active' }}" data-file-key="{{ d.file_key }}">
+    <span class="queue-icon">{{ '❌' if d.status == 'error' else '⏳' }}</span>
+    <span class="queue-name" title="{{ d.filename }}">{{ d.filename }}</span>
+    <span class="queue-status">
+      {% if d.status == 'error' %}
+      <span class="badge badge-error">{{ d.error }}</span>
+      {% else %}
+      <span class="badge badge-downloading">下载中...</span>
+      {% endif %}
+    </span>
+    <span class="queue-action">
+      {% if d.status == 'error' %}
+      <button class="btn btn-primary btn-sm" onclick="retryDownload('{{ d.file_key }}', this)">↻ 重试</button>
+      {% endif %}
+    </span>
+    {% if d.status == 'downloading' %}
+    {% set pct = (d.downloaded / d.total_size * 100)|round|int if d.total_size > 0 else 0 %}
+    <div class="queue-progress">
+      <div class="progress-track"><div class="progress-fill" style="width:{{ pct }}%"></div></div>
+      <span class="progress-text">{{ pct }}%</span>
+    </div>
+    {% endif %}
+  </div>
+  {% endfor %}
+  {% if active_downloads|length == 0 %}
+  <div class="queue-empty">暂无活动下载</div>
+  {% endif %}
+</div>
 
 <div class="controls">
   <input type="text" class="search-box" id="search" placeholder="🔍 搜索文件名/种子名..." oninput="filterAll()">
@@ -185,13 +240,25 @@ HTML_TEMPLATE = r"""
         <input type="checkbox" class="file-check" value="{{ f.file_key }}" data-filename="{{ f.filename }}" data-has-error="{{ '1' if f.status == 'error' else '0' }}">
         {% endif %}
       </span>
+      {% set auto_cat = f.auto_cat %}
       <span class="f-name" title="{{ f.filename }}">{{ f.filename }}</span>
       <span class="f-size">{{ f.size_str }}</span>
+      <span class="f-cat">
+        {% if f.status not in ('done', 'downloading', 'error') and not is_dead and not is_processing %}
+        <button class="cat-btn cat-tv {{ 'active' if auto_cat == 'TV' else '' }}" data-cat="TV" onclick="toggleCat(this, '{{ f.file_key }}')">📺</button>
+        <button class="cat-btn cat-mov {{ 'active' if auto_cat == 'Movie' else '' }}" data-cat="Movies" onclick="toggleCat(this, '{{ f.file_key }}')">🎬</button>
+        {% endif %}
+      </span>
       <span class="f-status">
         {% if f.status == 'done' %}
         <span class="badge badge-done">✅</span>
         {% elif f.status == 'downloading' %}
-        <span class="badge badge-downloading">⏳</span>
+        {% set fp = (f.downloaded / f.total_size * 100)|round|int if f.total_size > 0 else 0 %}
+        <div class="file-progress" style="display:flex;align-items:center;gap:4px;">
+          <span class="badge badge-downloading" style="min-width:32px;">⏳</span>
+          <div class="progress-track" style="width:50px;"><div class="progress-fill" style="width:{{ fp }}%"></div></div>
+          <span class="progress-text" style="font-size:0.7rem;">{{ fp }}%</span>
+        </div>
         {% elif f.status == 'error' %}
         <button class="btn btn-primary btn-sm" onclick="retryDownload('{{ f.file_key }}')">⬇️ 重新下载</button>
         <span class="badge badge-error" title="{{ f.error }}" style="margin-left:4px;">❌</span>
@@ -200,7 +267,7 @@ HTML_TEMPLATE = r"""
         {% elif is_processing %}
         <span class="badge badge-pending">⏳ RD 处理中</span>
         {% else %}
-        <button class="btn btn-primary btn-sm" onclick="downloadFile('{{ f.file_key }}')">⬇️ 下载</button>
+        <button class="btn btn-primary btn-sm" onclick="downloadFile('{{ f.file_key }}', null, this.closest('.file-row').querySelector('.cat-btn.active')?.dataset?.cat)">⬇️ 下载</button>
         {% endif %}
       </span>
     </div>
@@ -291,21 +358,33 @@ function setProgress(pct) {
 }
 
 /* Retry a failed download */
-async function retryDownload(fileKey) {
-  // 先清错误状态，再下载
-  try {
-    await fetch('/clear_status', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({file_key:fileKey}) });
-  } catch(e) {}
-  await new Promise(r => setTimeout(r, 300));
-  downloadFile(fileKey);
+async function retryDownload(fileKey, btn) {
+  // 立刻禁用按钮防止连点
+  if (btn) { btn.disabled = true; btn.textContent = '⏳'; }
+  // 直接调 downloadFile（download_file 自己会覆盖旧状态）
+  downloadFile(fileKey, btn);
 }
 
 /* Download a single file */
-async function downloadFile(fileKey, btn) {
-  if (!btn) btn = event.target;
-  btn.disabled = true; btn.textContent = '⏳';
+function toggleCat(btn, fileKey) {
+  const row = btn.closest('.file-row');
+  row.querySelectorAll('.cat-btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+}
+
+function getCat(row) {
+  const active = row?.querySelector('.cat-btn.active');
+  return active?.dataset?.cat;
+}
+
+async function downloadFile(fileKey, btn, cat) {
+  if (!btn) btn = typeof event !== 'undefined' ? event.target : null;
+  if (!btn) { /* 找不到按钮，直接发请求 */ }
+  else { btn.disabled = true; btn.textContent = '⏳'; }
+  const row = btn?.closest?.('.file-row');
+  const category = cat || getCat(row);
   try {
-    const r = await fetch('/download', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({file_key:fileKey}) });
+    const r = await fetch('/download', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({file_key:fileKey, category}) });
     const data = await r.json();
     if (data.ok) showToast(`✅ ${data.filename} 下载已启动`, 'success');
     else showToast(`❌ ${data.filename}: ${data.error}`, 'error');
@@ -416,17 +495,32 @@ function startPolling() {
       const r = await fetch('/api/status');
       const data = await r.json();
       if (!data.ok) return;
+
+      // 检测下载状态变更 → 刷新页面确保按钮正确显示
+      const downloading = Object.values(data.statuses).filter(s => s.status === 'downloading').length;
+      if (prevDownloadingCount > 0 && downloading === 0) {
+        // 下载全部结束了（完成或出错）→ 刷新页面显示最终状态
+        location.reload();
+        return;
+      }
+      prevDownloadingCount = downloading;
+
       // 更新每个文件行的状态标记
       for (const [fk, status] of Object.entries(data.statuses)) {
         const row = document.querySelector(`.file-row[data-file-key="${fk}"]`);
         if (!row) continue;
         updateRowStatus(row, status);
+        // 更新队列面板进度
+        updateQueueProgress(fk, status);
       }
       // 更新 group header 状态
       updateGroupHeaders(data.group_status);
     } catch(e) { /* silent */ }
   }, POLL_INTERVAL);
 }
+
+/* Track previous downloading count to detect state changes */
+let prevDownloadingCount = -1;
 
 function updateRowStatus(row, status) {
   const checkWrap = row.querySelector('.file-check-wrap');
@@ -444,7 +538,13 @@ function updateRowStatus(row, status) {
     // 恢复被隐藏的 checkbox（如果有）
   } else if (status.status === 'downloading') {
     checkWrap.innerHTML = '<span class="badge badge-downloading">⏳</span>';
-    statusCell.innerHTML = '<span class="badge badge-downloading">⏳</span>';
+    const d = status.downloaded || 0;
+    const t = status.total_size || 0;
+    const p = t > 0 ? Math.min(100, Math.round((d/t)*100)) : 0;
+    statusCell.innerHTML = '<div style="display:flex;align-items:center;gap:4px">'
+      + '<span class="badge badge-downloading" style="min-width:32px">⏳</span>'
+      + '<div class="progress-track" style="width:50px"><div class="progress-fill" style="width:'+p+'%"></div></div>'
+      + '<span class="progress-text" style="font-size:0.7rem">'+p+'%</span></div>';
   } else if (status.status === 'error') {
     const errTxt = status.error || '?';
     statusCell.innerHTML = `<span class="badge badge-error" title="${errTxt}">❌</span>`;
@@ -453,6 +553,21 @@ function updateRowStatus(row, status) {
     statusCell.innerHTML = `<button class="btn btn-primary btn-sm" onclick="downloadFile('${row.dataset.fileKey}')">⬇️ 下载</button>`;
   } else if (status.status === 'error') {
     statusCell.innerHTML = `<button class="btn btn-primary btn-sm" onclick="retryDownload('${row.dataset.fileKey}')">⬇️ 重新下载</button><span class="badge badge-error" style="margin-left:4px;">❌</span>`;
+  }
+}
+
+function updateQueueProgress(fk, status) {
+  const queueItem = document.querySelector(`.queue-item[data-file-key="${fk}"]`);
+  if (!queueItem) return;
+  const fill = queueItem.querySelector('.progress-fill');
+  const text = queueItem.querySelector('.progress-text');
+  if (!fill || !text) return;
+  const downloaded = status.downloaded || 0;
+  const total = status.total_size || 0;
+  if (total > 0) {
+    const pct = Math.min(100, Math.round((downloaded / total) * 100));
+    fill.style.width = pct + '%';
+    text.textContent = pct + '%';
   }
 }
 
@@ -490,13 +605,35 @@ startPolling();
 
 def build_groups():
     """将文件按 torrent 分组"""
+    # 每次构建前清理 stale 状态
+    clean_stale_downloads()
+
     try:
         from rd_api import get_all_files
         rd_files = get_all_files()
     except Exception as e:
-        return [], f"RD API 错误: {e}"
+        return [], [], f"RD API 错误: {e}"
 
     statuses = get_all_statuses()
+
+    # 构建活动下载列表
+    active_downloads = []
+    for file_key, s in statuses.items():
+        if s.get("status") in ("downloading", "error"):
+            # 从 RD 文件列表找对应的文件名
+            fname = file_key  # fallback
+            for f in rd_files:
+                if f"{f['torrent_id']}_{f['file_id'] if f['file_id'] else '0'}" == file_key:
+                    fname = f["filename"]
+                    break
+            active_downloads.append({
+                "file_key": file_key,
+                "filename": fname,
+                "status": s.get("status"),
+                "error": s.get("error", ""),
+                "downloaded": s.get("downloaded", 0),
+                "total_size": s.get("total_size", 0),
+            })
 
     # 按 torrent_id 分组
     torrent_map = {}
@@ -511,6 +648,8 @@ def build_groups():
             }
         file_key = f"{tid}_{f['file_id'] if f['file_id'] else '0'}"
         s = statuses.get(file_key, {})
+        import re
+        auto_cat = "TV" if re.search(r'S\d{2}E\d{2}', f["filename"], re.IGNORECASE) else "Movies"
         entry = {
             "file_key": file_key,
             "file_id": f["file_id"],
@@ -521,6 +660,9 @@ def build_groups():
             "error": s.get("error", ""),
             "rd_ready": f.get("rd_ready", True),
             "rd_status": f.get("rd_status", "downloaded"),
+            "auto_cat": auto_cat,
+            "downloaded": s.get("downloaded", 0),
+            "total_size": s.get("total_size", 0),
             "search_text": f"{f['filename'].lower()} {f['torrent_title'].lower()}",
         }
         torrent_map[tid]["files"].append(entry)
@@ -561,7 +703,7 @@ def build_groups():
 
     # 稳定排序：按种子标题字母序（不动了）
     groups.sort(key=lambda g: g["torrent_title"].lower())
-    return groups, None
+    return groups, active_downloads, None
 
 
 def _fmt_size(b):
@@ -574,7 +716,7 @@ def _fmt_size(b):
 
 @app.route("/")
 def index():
-    groups, error = build_groups()
+    groups, active_downloads, error = build_groups()
 
     total_files = sum(len(g["files"]) for g in groups)
     done_count = sum(g["done_count"] for g in groups)
@@ -585,13 +727,14 @@ def index():
     return render_template_string(
         HTML_TEMPLATE,
         groups=groups,
+        active_downloads=active_downloads,
         torrent_count=len(groups),
         total_files=total_files,
         done_count=done_count,
         downloading_count=downloading_count,
         error_count=error_count,
         free_space=free or "?",
-        has_active_downloads=downloading_count > 0,
+        has_active_downloads=(downloading_count > 0 or error_count > 0),
         has_errors=error_count > 0,
     )
 
@@ -648,9 +791,15 @@ def download():
     except Exception as e:
         return jsonify({"ok": False, "error": f"获取文件信息失败: {e}"}), 500
 
-    # 后台线程下载
+    # 立即标记为 downloading（避免 race condition）
+    from downloader import mark_started
+    fk = f"{torrent_id}_{file_id if file_id else '0'}"
+    mark_started(fk)
+
+    # 后台线程实际下载
+    category = data.get("category")
     def _run():
-        download_file(link, filename, torrent_id, file_id)
+        download_file(link, filename, torrent_id, file_id, category=category)
 
     thread = threading.Thread(target=_run, daemon=True)
     thread.start()
@@ -689,7 +838,7 @@ def clear_status():
 @app.route("/api/files")
 def api_files():
     """返回 JSON 格式的文件列表"""
-    groups, error = build_groups()
+    groups, _, error = build_groups()
     if error:
         return jsonify({"ok": False, "error": error}), 500
     return jsonify({"ok": True, "groups": groups})
@@ -702,7 +851,7 @@ def api_status():
     statuses = get_all_statuses()
 
     # 同时返回每个 group 的汇总状态
-    groups, _ = build_groups()
+    groups, _, _ = build_groups()
     group_status = {}
     for g in groups:
         group_status[g["torrent_id"]] = {
@@ -739,9 +888,20 @@ if __name__ == "__main__":
     import subprocess, logging
     logging.basicConfig(level=logging.INFO)
 
-    # 清理陈旧下载
-    from downloader import clean_stale_downloads
+    # 清理陈旧下载 + 启动后台 stale cleaner
+    from downloader import clean_stale_downloads, ensure_stale_cleaner, _load_status, _save_status
     clean_stale_downloads()
+    # 强制标记所有剩余 downloading 为错误（它们的线程已随旧进程死亡）
+    s = _load_status()
+    changed = False
+    for k, v in list(s.items()):
+        if v.get("status") == "downloading":
+            s[k] = {**v, "status": "error", "error": "进程重启，下载线程已终止", "completed": datetime.now().isoformat()}
+            changed = True
+    if changed:
+        _save_status(s)
+        print(f"⚠️ 标记 {changed} 个中断的下载为错误")
+    ensure_stale_cleaner()
 
     # 后台预热
     threading.Thread(target=_warm_cache, daemon=True).start()
